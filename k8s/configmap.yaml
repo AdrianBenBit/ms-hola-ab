@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ms-hola-config
+  namespace: adrianbenbit-dev
+data:
+  CHAO_URL: "http://ms-chao:8000"
