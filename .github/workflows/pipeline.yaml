@@ -1,0 +1,163 @@
+name: CI-CD ms-hola
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+
+  build:
+    name: Build and Push Docker Image
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: adrianbenbit
+          password: ${{ secrets.DOCKERHUB_PAT }}
+
+      - name: Build and Push Docker Image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: adrianbenbit/img-hola-ab:${{ github.sha }}
+
+  deploy:
+    name: Deploy to OpenShift
+    needs: build
+    runs-on: ubuntu-latest
+
+    env:
+      OPENSHIFT_SERVER: ${{ secrets.OPENSHIFT_SERVER }}
+      OPENSHIFT_TOKEN: ${{ secrets.OPENSHIFT_TOKEN }}
+      OPENSHIFT_NAMESPACE: ${{ secrets.OPENSHIFT_NAMESPACE }}
+      IMAGE_TAG: ${{ github.sha }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install OpenShift CLI
+        run: |
+          curl -fsSL \
+            https://mirror.openshift.com/pub/openshift-v4/clients/ocp/stable/openshift-client-linux.tar.gz \
+            -o oc.tar.gz
+
+          tar -xzf oc.tar.gz oc
+
+          sudo install oc /usr/local/bin/oc
+
+          oc version --client
+
+      - name: Validate configuration
+        run: |
+          test -n "$OPENSHIFT_SERVER" || {
+            echo "ERROR: OPENSHIFT_SERVER no configurado"
+            exit 1
+          }
+
+          test -n "$OPENSHIFT_TOKEN" || {
+            echo "ERROR: OPENSHIFT_TOKEN no configurado"
+            exit 1
+          }
+
+          test -n "$OPENSHIFT_NAMESPACE" || {
+            echo "ERROR: OPENSHIFT_NAMESPACE no configurado"
+            exit 1
+          }
+
+      - name: Login to OpenShift
+        run: |
+          oc login "$OPENSHIFT_SERVER" \
+            --token="$OPENSHIFT_TOKEN"
+
+          oc project "$OPENSHIFT_NAMESPACE"
+
+      - name: Configure Deployment Image
+        run: |
+          sed -i \
+            "s|adrianbenbit/img-hola-ab:IMAGE_TAG|adrianbenbit/img-hola-ab:${IMAGE_TAG}|g" \
+            k8s/deployment.yaml
+
+          echo "Imagen configurada:"
+          grep "image:" k8s/deployment.yaml
+
+          if grep -Eq 'IMAGE_TAG|REEMPLAZAR_SHA' k8s/deployment.yaml; then
+            echo "ERROR: El Deployment contiene un marcador sin reemplazar"
+            exit 1
+          fi
+
+          grep -Fq "image: adrianbenbit/img-hola-ab:${IMAGE_TAG}" \
+            k8s/deployment.yaml || {
+              echo "ERROR: La imagen no corresponde al SHA actual"
+              exit 1
+            }
+
+      - name: Apply ConfigMap
+        run: |
+          oc apply -n "$OPENSHIFT_NAMESPACE" \
+            -f k8s/configmap.yaml
+
+      - name: Deploy Application
+        run: |
+          oc apply -n "$OPENSHIFT_NAMESPACE" \
+            -f k8s/deployment.yaml
+
+          oc apply -n "$OPENSHIFT_NAMESPACE" \
+            -f k8s/service.yaml
+
+          oc apply -n "$OPENSHIFT_NAMESPACE" \
+            -f k8s/hpa.yaml
+
+          oc apply -n "$OPENSHIFT_NAMESPACE" \
+            -f k8s/route.yaml
+
+      - name: Verify Deployment
+        run: |
+          oc rollout status deployment/ms-hola \
+            -n "$OPENSHIFT_NAMESPACE" \
+            --timeout=180s
+
+          echo "Deployment:"
+          oc get deployment ms-hola -n "$OPENSHIFT_NAMESPACE"
+
+          echo "Pods:"
+          oc get pods \
+            -n "$OPENSHIFT_NAMESPACE" \
+            -l app=ms-hola
+
+          echo "Imagen desplegada:"
+          oc get deployment ms-hola \
+            -n "$OPENSHIFT_NAMESPACE" \
+            -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+
+          echo "HPA:"
+          oc get hpa ms-hola -n "$OPENSHIFT_NAMESPACE"
+
+          echo "Route:"
+          oc get route ms-hola -n "$OPENSHIFT_NAMESPACE"
+
+      - name: Validate Service Communication
+        run: |
+          oc run "test-hola-${GITHUB_RUN_ID}" \
+            -n "$OPENSHIFT_NAMESPACE" \
+            --image=curlimages/curl:8.12.1 \
+            --restart=Never \
+            --rm \
+            -i \
+            --command -- \
+            curl --fail --silent --show-error \
+            --max-time 15 \
+            http://ms-hola:8000/hola
